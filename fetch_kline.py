@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import io
 import json
 import logging
 import random
@@ -34,8 +36,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("fetch_mktcap")
 
-# Baostock 使用全局连接，查询必须串行化
-_BAOSTOCK_LOCK = threading.Lock()
+# Baostock 使用全局连接，查询必须串行化；连接可能过期，需要定期/失败后续期
+_BAOSTOCK_LOCK = threading.RLock()
+_BAOSTOCK_LAST_LOGIN = 0.0
+_BAOSTOCK_LOGIN_TTL = 300  # 秒，超过该时间自动重新登录
 
 # 屏蔽第三方库多余 INFO 日志
 for noisy in ("httpx", "urllib3", "_client", "akshare"):
@@ -63,7 +67,7 @@ def _get_mktcap_ak() -> pd.DataFrame:
 
 def _candidate_a_share_codes() -> List[str]:
     """生成当前筛选规则覆盖的 A 股代码候选集，用于批量查询行情快照。"""
-    prefixes = ("600", "601", "603", "605", "000", "001", "002", "300", "301")
+    prefixes = ("600", "601", "603", "605", "000", "001", "002", "003")
     return [f"{prefix}{i:03d}" for prefix in prefixes for i in range(1000)]
 
 def _get_mktcap_tx() -> pd.DataFrame:
@@ -155,8 +159,8 @@ def get_constituents(
 
     # 只保留正常的A股股票代码（以60、00、30开头）
     cond = (df["mktcap"] >= min_cap) & (df["mktcap"] <= max_cap)
-    # 只允许A股代码格式：600xxx, 601xxx, 603xxx, 605xxx, 000xxx, 001xxx, 002xxx, 300xxx, 301xxx
-    cond &= df["code"].str.match(r'^(60[0135]|00[012]|30[01])\d{3}$')
+    # 只允许A股代码格式：600xxx, 601xxx, 603xxx, 605xxx, 000xxx-003xxx, 300xxx, 301xxx
+    cond &= df["code"].str.match(r'^(60[0135]|00[0-3]|30[01])\d{3}$')
     if small_player:
         # 排除创业板、科创板等（根据需要调整）
         cond &= ~df["code"].str.startswith(("300", "301", "688", "8", "4"))
@@ -185,6 +189,21 @@ COLUMN_MAP_HIST_AK = {
     "成交额": "amount",
     "换手率": "turnover",
 }
+
+# 统一输出列：成交额单位元，换手率单位 %
+OUTPUT_COLUMNS = ["date", "open", "close", "high", "low", "volume", "amount", "turnover"]
+
+
+def _finalize(df: pd.DataFrame) -> pd.DataFrame:
+    """统一列顺序、类型与缺失列，保证各数据源输出格式一致。"""
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"])
+    for col in OUTPUT_COLUMNS[1:]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        else:
+            df[col] = float("nan")
+    return df[OUTPUT_COLUMNS].sort_values("date").reset_index(drop=True)
 
 _FREQ_MAP = {
     0: "5m",
@@ -218,6 +237,7 @@ def _get_kline_tushare(code: str, start: str, end: str, adjust: str) -> pd.DataF
                 start_date=start,
                 end_date=end,
                 freq="D",
+                factors=["tor"],
             )
             break
         except Exception as e:
@@ -229,21 +249,21 @@ def _get_kline_tushare(code: str, start: str, end: str, adjust: str) -> pd.DataF
     if df is None or df.empty:
         return pd.DataFrame()
 
-    df = df.rename(columns={"trade_date": "date", "vol": "volume"})[
-        ["date", "open", "close", "high", "low", "volume"]
-    ].copy()
+    df = df.rename(
+        columns={"trade_date": "date", "vol": "volume", "turnover_rate": "turnover"}
+    ).copy()
     df["date"] = pd.to_datetime(df["date"])
-    df[[c for c in df.columns if c != "date"]] = df[[c for c in df.columns if c != "date"]].apply(
-        pd.to_numeric, errors="coerce"
-    )    
-    return df.sort_values("date").reset_index(drop=True)
+    if "amount" in df.columns:
+        # Tushare 成交额单位为千元，统一换算为元
+        df["amount"] = pd.to_numeric(df["amount"], errors="coerce") * 1000
+    return _finalize(df)
 
 # ---------- AKShare 工具函数 ---------- #
 
 def _get_kline_akshare(code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
     for attempt in range(1, 4):
         try:
-            df = ak.stock_zh_a_hist(
+            df = ak.stock_zh_a_hist_em(
                 symbol=code,
                 period="daily",
                 start_date=start,
@@ -265,11 +285,8 @@ def _get_kline_akshare(code: str, start: str, end: str, adjust: str) -> pd.DataF
         .rename(columns=COLUMN_MAP_HIST_AK)
         .assign(date=lambda x: pd.to_datetime(x["date"]))
     )
-    df[[c for c in df.columns if c != "date"]] = df[[c for c in df.columns if c != "date"]].apply(
-        pd.to_numeric, errors="coerce"
-    )
-    df = df[["date", "open", "close", "high", "low", "volume"]]
-    return df.sort_values("date").reset_index(drop=True)
+    # 东财换手率已是百分比，成交额已是元
+    return _finalize(df)
 
 # ---------- 新浪日线工具函数 ---------- #
 
@@ -281,7 +298,7 @@ def _get_kline_sina(code: str, start: str, end: str, adjust: str, freq_code: int
     symbol = ("sh" if code.startswith("6") else "sz") + code.zfill(6)
     for attempt in range(1, 4):
         try:
-            df = ak.stock_zh_a_daily(
+            df = ak.stock_zh_a_hist_sina(
                 symbol=symbol,
                 start_date=start,
                 end_date=end,
@@ -297,14 +314,49 @@ def _get_kline_sina(code: str, start: str, end: str, adjust: str, freq_code: int
     if df is None or df.empty:
         return pd.DataFrame()
 
-    df = df[["date", "open", "close", "high", "low", "volume"]].copy()
-    df["date"] = pd.to_datetime(df["date"])
-    df[[c for c in df.columns if c != "date"]] = df[[c for c in df.columns if c != "date"]].apply(
-        pd.to_numeric, errors="coerce"
-    )
+    df = df.copy()
     # 新浪成交量单位为股，转换为手，与东财/mootdx 历史数据保持一致
-    df["volume"] = df["volume"] / 100
-    return df.sort_values("date").reset_index(drop=True)
+    df["volume"] = pd.to_numeric(df["volume"], errors="coerce") / 100
+    # 新浪换手率为小数，转换为百分比
+    if "turnover" in df.columns:
+        df["turnover"] = pd.to_numeric(df["turnover"], errors="coerce") * 100
+    return _finalize(df)
+
+# ---------- 腾讯日线工具函数 ---------- #
+
+def _get_kline_tx(code: str, start: str, end: str, adjust: str, freq_code: int) -> pd.DataFrame:
+    """腾讯日线接口（经 akshare 封装）；速度快且不依赖 JS 引擎，适合多线程。"""
+    if freq_code not in (4, 9):
+        raise ValueError("tx 数据源仅支持日线，请使用 --frequency 4")
+
+    symbol = ("sh" if code.startswith("6") else "sz") + code.zfill(6)
+    for attempt in range(1, 4):
+        try:
+            # 腾讯接口内部使用 tqdm 打印进度，多线程下会污染输出，这里临时屏蔽
+            with contextlib.redirect_stderr(io.StringIO()):
+                df = ak.stock_zh_a_hist_tx(
+                    symbol=symbol,
+                    start_date=start,
+                    end_date=end,
+                    adjust=adjust,
+                )
+            break
+        except Exception as e:
+            logger.warning("腾讯拉取 %s 失败(%d/3): %s", code, attempt, e)
+            time.sleep(random.uniform(1, 2) * attempt)
+    else:
+        return pd.DataFrame()
+
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    df = df.copy()
+    # 腾讯成交量单位为股，转换为手
+    df["volume"] = pd.to_numeric(df["volume"], errors="coerce") / 100
+    # 腾讯换手率为小数，转换为百分比
+    if "turnover" in df.columns:
+        df["turnover"] = pd.to_numeric(df["turnover"], errors="coerce") * 100
+    return _finalize(df)
 
 # ---------- Baostock / efinance 工具函数 ---------- #
 
@@ -321,8 +373,24 @@ _EF_FREQ_MAP = {
 _EF_ADJUST_MAP = {"qfq": 1, "hfq": 2, "": 0}
 
 
+def _baostock_login(force: bool = False) -> None:
+    """登录/续期 Baostock；默认 5 分钟内复用连接。"""
+    global _BAOSTOCK_LAST_LOGIN
+    import baostock as bs
+
+    with _BAOSTOCK_LOCK:
+        now = time.time()
+        if not force and _BAOSTOCK_LAST_LOGIN and now - _BAOSTOCK_LAST_LOGIN < _BAOSTOCK_LOGIN_TTL:
+            return
+        result = bs.login()
+        if str(result.error_code) != "0":
+            raise RuntimeError(f"baostock 登录失败: {result.error_msg}")
+        _BAOSTOCK_LAST_LOGIN = time.time()
+        logger.info("baostock 登录成功")
+
+
 def _get_kline_baostock(code: str, start: str, end: str, adjust: str, freq_code: int) -> pd.DataFrame:
-    """Baostock 历史 K 线；登录在主入口完成，连接由锁保护。"""
+    """Baostock 历史 K 线；连接过期时自动重新登录并重试。"""
     import baostock as bs
 
     if freq_code not in _BS_FREQ_MAP:
@@ -331,33 +399,56 @@ def _get_kline_baostock(code: str, start: str, end: str, adjust: str, freq_code:
     symbol = ("sh." if code.startswith("6") else "sz.") + code.zfill(6)
     start_fmt = f"{start[:4]}-{start[4:6]}-{start[6:8]}"
     end_fmt = f"{end[:4]}-{end[4:6]}-{end[6:8]}"
-    fields = "date,code,open,high,low,close,volume"
+    # turn（换手率）仅日/周/月线提供，分钟线含该字段会查询失败
+    if freq_code in (4, 5, 6, 9):
+        fields = "date,code,open,high,low,close,volume,amount,turn"
+    else:
+        fields = "date,code,open,high,low,close,volume,amount"
 
+    last_error = "未知错误"
     with _BAOSTOCK_LOCK:
-        rs = bs.query_history_k_data_plus(
-            symbol,
-            fields,
-            start_date=start_fmt,
-            end_date=end_fmt,
-            frequency=_BS_FREQ_MAP[freq_code],
-            adjustflag=_BS_ADJUST_MAP[adjust],
-        )
-        if str(rs.error_code) != "0":
-            raise RuntimeError(f"baostock 查询 {code} 失败: {rs.error_msg}")
-        rows = []
-        while rs.next():
-            rows.append(rs.get_row_data())
+        for attempt in range(1, 4):
+            # 首次复用现有连接；失败后强制重新登录再试
+            _baostock_login(force=attempt > 1)
+            try:
+                rs = bs.query_history_k_data_plus(
+                    symbol,
+                    fields,
+                    start_date=start_fmt,
+                    end_date=end_fmt,
+                    frequency=_BS_FREQ_MAP[freq_code],
+                    adjustflag=_BS_ADJUST_MAP[adjust],
+                )
+                if str(rs.error_code) == "0":
+                    rows = []
+                    while rs.next():
+                        rows.append(rs.get_row_data())
+                    break
+                last_error = rs.error_msg
+                logger.warning(
+                    "baostock 查询 %s 失败(%d/3): %s，重新登录后重试",
+                    code, attempt, rs.error_msg,
+                )
+            except Exception as e:
+                last_error = str(e)
+                logger.warning(
+                    "baostock 查询 %s 异常(%d/3): %s，重新登录后重试",
+                    code, attempt, e,
+                )
+            if attempt < 3:
+                time.sleep(attempt)
+        else:
+            raise RuntimeError(f"baostock 查询 {code} 连续三次失败: {last_error}")
 
     if not rows:
         return pd.DataFrame()
 
     df = pd.DataFrame(rows, columns=fields.split(","))
-    df["date"] = pd.to_datetime(df["date"])
-    numeric_cols = ["open", "high", "low", "close", "volume"]
-    df[numeric_cols] = df[numeric_cols].apply(pd.to_numeric, errors="coerce")
+    df = df.rename(columns={"turn": "turnover"})
     # Baostock 成交量单位为股，转换为手
-    df["volume"] = df["volume"] / 100
-    return df[["date", "open", "close", "high", "low", "volume"]].sort_values("date").reset_index(drop=True)
+    df["volume"] = pd.to_numeric(df["volume"], errors="coerce") / 100
+    # turn 单位已是百分比，无需换算
+    return _finalize(df)
 
 
 def _get_kline_efinance(code: str, start: str, end: str, adjust: str, freq_code: int) -> pd.DataFrame:
@@ -390,11 +481,8 @@ def _get_kline_efinance(code: str, start: str, end: str, adjust: str, freq_code:
         }
     )
     df = df.loc[:, ~df.columns.duplicated()]
-    df = df[["date", "open", "close", "high", "low", "volume"]].copy()
-    df["date"] = pd.to_datetime(df["date"])
-    numeric_cols = ["open", "close", "high", "low", "volume"]
-    df[numeric_cols] = df[numeric_cols].apply(pd.to_numeric, errors="coerce")
-    return df.sort_values("date").reset_index(drop=True)
+    # efinance 换手率已是百分比，成交额已是元
+    return _finalize(df)
 
 # ---------- Mootdx 工具函数 ---------- #
 
@@ -426,9 +514,9 @@ def _get_kline_mootdx(code: str, start: str, end: str, adjust: str, freq_code: i
     df["date"] = pd.to_datetime(df["date"]).dt.normalize()
     start_ts = pd.to_datetime(start, format="%Y%m%d")
     end_ts = pd.to_datetime(end, format="%Y%m%d")
-    df = df[(df["date"].dt.date >= start_ts.date()) & (df["date"].dt.date <= end_ts.date())].copy()    
-    df = df.sort_values("date").reset_index(drop=True)    
-    return df[["date", "open", "close", "high", "low", "volume"]]
+    df = df[(df["date"].dt.date >= start_ts.date()) & (df["date"].dt.date <= end_ts.date())].copy()
+    # Mootdx 不提供换手率，_finalize 会补空值
+    return _finalize(df)
 
 # ---------- 通用接口 ---------- #
 
@@ -446,6 +534,8 @@ def get_kline(
         return _get_kline_akshare(code, start, end, adjust)
     elif datasource == "sina":
         return _get_kline_sina(code, start, end, adjust, freq_code)
+    elif datasource == "tx":
+        return _get_kline_tx(code, start, end, adjust, freq_code)
     elif datasource == "baostock":
         return _get_kline_baostock(code, start, end, adjust, freq_code)
     elif datasource == "efinance":
@@ -453,7 +543,7 @@ def get_kline(
     elif datasource == "mootdx":        
         return _get_kline_mootdx(code, start, end, adjust, freq_code)
     else:
-        raise ValueError("datasource 仅支持 'tushare', 'akshare', 'sina', 'baostock', 'efinance' 或 'mootdx'")
+        raise ValueError("datasource 仅支持 'tushare', 'akshare', 'sina', 'tx', 'baostock', 'efinance' 或 'mootdx'")
 
 # ---------- 数据校验 ---------- #
 
@@ -524,7 +614,7 @@ def fetch_one(
 
 def main():
     parser = argparse.ArgumentParser(description="按市值筛选 A 股并抓取历史 K 线")
-    parser.add_argument("--datasource", choices=["tushare", "akshare", "sina", "baostock", "efinance", "mootdx"], default="tushare", help="历史 K 线数据源")
+    parser.add_argument("--datasource", choices=["tushare", "akshare", "sina", "tx", "baostock", "efinance", "mootdx"], default="tushare", help="历史 K 线数据源")
     parser.add_argument("--mktcap-source", choices=["auto", "tencent", "akshare", "tushare"], default="auto", help="市值快照数据源")
     parser.add_argument("--frequency", type=int, choices=list(_FREQ_MAP.keys()), default=4, help="K线频率编码，参见说明")
     parser.add_argument("--exclude-gem", default=True, help="True则排除创业板/科创板/北交所")
@@ -545,10 +635,7 @@ def main():
         pro = ts.pro_api()
     elif args.datasource == "baostock":
         import baostock as bs
-        login_result = bs.login()
-        if str(login_result.error_code) != "0":
-            raise RuntimeError(f"baostock 登录失败: {login_result.error_msg}")
-        logger.info("baostock 登录成功")
+        _baostock_login(force=True)
 
     # ---------- 日期解析 ---------- #
     start = dt.date.today().strftime("%Y%m%d") if args.start.lower() == "today" else args.start
@@ -569,7 +656,7 @@ def main():
         mktcap_df = _get_mktcap_mootdx()
     elif args.datasource == "tushare":
         mktcap_df = _get_mktcap_ts()
-    elif args.datasource in ("sina", "baostock", "efinance"):
+    elif args.datasource in ("sina", "tx", "baostock", "efinance"):
         mktcap_df = _get_mktcap_tx()
     else:
         # 自动模式：AKShare -> Tushare -> 腾讯行情
@@ -594,7 +681,7 @@ def main():
     all_codes = sorted(set(codes_from_filter) | set(local_codes))
     # 再次筛选，只保留符合A股代码格式的股票
     import re
-    codes = [code for code in all_codes if re.match(r'^(60[0135]|00[012]|30[01])\d{3}$', code)]
+    codes = [code for code in all_codes if re.match(r'^(60[0135]|00[0-3]|30[01])\d{3}$', code)]
 
     if not codes:
         logger.error("筛选结果为空，请调整参数！")

@@ -1,6 +1,6 @@
 # Z哥战法的Python实现
 
-> **更新时间：2026-12-05** – 新增新浪 / Baostock / efinance 数据源、腾讯市值快照与 `--mktcap-source` 参数。
+> **更新时间：2026-12-05** – 新增**腾讯（tx）数据源**（支持高并发，全量约 1~2 分钟）、新浪 / Baostock / efinance 数据源、腾讯市值快照与 `--mktcap-source` 参数。
 
 ---
 
@@ -36,7 +36,7 @@
 
 | 名称                    | 功能简介                                                                                                             |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| **`fetch_kline.py`**  | *按市值筛选* A 股股票，并抓取其**历史 K 线**保存为 CSV。支持 **AkShare / Tushare / Mootdx / Sina / Baostock / efinance** 六大数据源，自动增量更新、多线程下载。市值快照可通过 `--mktcap-source` 选择，每次运行实时拉取。 |
+| **`fetch_kline.py`**  | *按市值筛选* A 股股票，并抓取其**历史 K 线**保存为 CSV。支持 **腾讯（tx）/ Sina / Baostock / AkShare / Tushare / efinance / Mootdx** 七大数据源，自动增量更新、多线程下载。其中 **腾讯源实测速度最快且支持高并发**（15 线程下全量主板约 1~2 分钟）。市值快照可通过 `--mktcap-source` 选择，每次运行实时拉取。 |
 | **`select_stock.py`** | 读取本地 CSV 行情，依据 `configs.json` 中的 **Selector** 定义批量选股，结果输出到 `select_results.log` 与控制台。                            |
 
 内置策略（见 `Selector.py`）：
@@ -100,10 +100,13 @@ python -m mootdx bestip -vv
 
 ### 数据源选择与推荐
 
+> **当前推荐使用腾讯（`tx`）数据源。** 实测它是所有免费源里最快的：单只约 0.065 秒，15 线程稳定运行不崩溃，主板 1872 只全量下载约 **1~2 分钟**（Baostock 串行需要数小时，新浪多线程会崩溃）。它与 Baostock 的数据口径一致（收盘价完全相同、成交额差 < 50 元、换手率差 < 0.01%），两者数据可以混用。
+
 | `--datasource` | 数据来源 | 当前状态 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `sina` | 新浪日线（经 AkShare 的 `stock_zh_a_daily`） | ✅ **推荐** | 当前环境可用，抓取快；仅支持日线（编码 4/9）。 |
-| `baostock` | Baostock 证券宝 | ✅ 可用 | 免费、稳定，支持日/周/月及分钟线；查询串行，单只约 3 秒。 |
+| `tx` | 腾讯日线（经 AkShare 的 `stock_zh_a_hist_tx`） | ✅ **推荐** | **速度最快、支持高并发**：单只约 0.065 秒，15 线程稳定；仅支持日线（编码 4/9）；数据精度略低于 Baostock（金额差 <50 元）。 |
+| `sina` | 新浪日线（经 AkShare 的 `stock_zh_a_hist_sina`） | ⚠️ 可用但不建议多线程 | 单只最快，但底层用 `py_mini_racer` 解密，非线程安全，8 线程以上会崩溃；仅支持日线（编码 4/9）。 |
+| `baostock` | Baostock 证券宝 | ✅ 可用 | 免费、稳定，支持日/周/月及分钟线；查询串行，单只约 3 秒；连接过期会自动重登并重试。 |
 | `akshare` | 东方财富公开接口 | ⚠️ 当前环境常失败 | 易受代理/网络影响，报 `RemoteDisconnected`。 |
 | `efinance` | 东方财富公开接口 | ⚠️ 当前环境不可用 | 与 AkShare 同源，同样受代理阻断；网络正常时可用。 |
 | `tushare` | Tushare Pro | ⚠️ 需 Token | 需要注册并填入 Token；当前环境曾出现 DNS 解析失败。 |
@@ -122,11 +125,11 @@ python -m mootdx bestip -vv
 
 ### 下载历史行情
 
-推荐命令（新浪日线 + 腾讯市值快照）：
+推荐命令（腾讯日线 + 腾讯市值快照，速度最快）：
 
 ```bash
 python fetch_kline.py \
-  --datasource sina        # sina / baostock / akshare / efinance / tushare / mootdx
+  --datasource tx          # tx / baostock / sina / akshare / efinance / tushare / mootdx
   --mktcap-source tencent  # tencent / auto / akshare / tushare
   --frequency 4            # K 线频率编码（4 = 日线）
   --exclude-gem true       # 排除创业板 / 科创板 / 北交所
@@ -135,8 +138,10 @@ python fetch_kline.py \
   --start 20190101         # 起始日期（YYYYMMDD 或 today）
   --end today              # 结束日期
   --out ./data             # 输出目录
-  --workers 4              # 并发线程数
+  --workers 15             # 并发线程数（tx 支持高并发，10~15 最佳）
 ```
+
+> 实测参考：`--datasource tx --workers 15` 增量补齐 697 只股票仅用 **79 秒**；全量 1872 只首次下载约 1~2 分钟。作为对比，同样任务用 `baostock` 需数小时，且 `--workers` 必须设为 1~2。
 
 Baostock 备用命令：
 
@@ -182,7 +187,7 @@ python select_stock.py \
 
 | 参数                  | 默认值        | 说明                                                       |
 | ------------------- | ---------- | -------------------------------------------------------- |
-| `--datasource`      | `tushare`  | K 线数据源：`tushare` / `akshare` / `sina` / `baostock` / `efinance` / `mootdx` |
+| `--datasource`      | `tushare`  | K 线数据源：`tushare` / `akshare` / `sina` / `tx` / `baostock` / `efinance` / `mootdx` |
 | `--mktcap-source`   | `auto`     | 市值快照源：`auto` / `tencent` / `akshare` / `tushare`           |
 | `--frequency`       | `4`        | K 线频率编码（下表）                                              |
 | `--exclude-gem`     | `true`     | 排除创业板/科创板/北交所                                           |
@@ -190,7 +195,7 @@ python select_stock.py \
 | `--max-mktcap`      | `+inf`     | 最大总市值（元）                                               |
 | `--start` / `--end` | `20190101` / `today` | 日期范围，`YYYYMMDD` 或 `today`                     |
 | `--out`             | `./data`   | 输出目录                                                   |
-| `--workers`         | `3`        | 并发线程数；Baostock 内部串行，建议 `1~2`                          |
+| `--workers`         | `3`        | 并发线程数；tx 建议 `10~15`，baostock 内部串行建议 `1~2`          |
 
 #### K 线频率编码
 
@@ -213,13 +218,42 @@ python select_stock.py \
 
 | 数据源 | 支持编码 | 说明 |
 | :--- | :--- | :--- |
-| `sina` | `4`、`9` | 仅日线，其他编码会明确报错。 |
+| `sina` | `4`、`9` | 仅日线，其他编码会明确报错；受 JS 引擎限制不能多线程。 |
+| `tx` | `4`、`9` | 仅日线，其他编码会明确报错；支持多线程，速度快。 |
 | `baostock` | `0~6`、`9` | 5m/15m/30m/1h/日/周/月，成交量自动从股换算为手。 |
 | `efinance` | `0~6`、`9` | 5m/15m/30m/1h/日/周/月，底层为东方财富接口。 |
 | `akshare` / `tushare` | `4`、`9` | 实际按日线抓取；其他编码会被忽略。 |
 | `mootdx` | `0~11` | 支持全部编码，但未复权且当前环境实测不可用。 |
 
 > `7`、`8`（1 分）与 `10`、`11`（季线/年线）仅 Mootdx 支持；如需使用这些周期，请先确认 Mootdx 行情服务可用。
+
+#### 输出 CSV 字段
+
+每个 CSV 固定 8 列，列顺序与单位如下：
+
+| 列 | 含义 | 单位 | 备注 |
+| :--- | :--- | :--- | :--- |
+| `date` | 交易日 | — | `YYYY-MM-DD` |
+| `open` | 开盘价 | 元 | 前复权（`qfq`） |
+| `close` | 收盘价 | 元 | 前复权 |
+| `high` | 最高价 | 元 | 前复权 |
+| `low` | 最低价 | 元 | 前复权 |
+| `volume` | 成交量 | 手 | 1 手 = 100 股；新浪/Baostock 原始为股，已除以 100 |
+| `amount` | 成交额 | 元 | Tushare 原始为千元，已乘以 1000 |
+| `turnover` | 换手率 | % | 新浪 / 腾讯原始为小数，已乘以 100 |
+
+各数据源字段支持情况：
+
+| 数据源 | `amount` | `turnover` | 说明 |
+| :--- | :--- | :--- | :--- |
+| `sina` | ✅ | ✅ | 换手率由新浪直接提供（成交量/流通股本） |
+| `tx` | ✅ | ✅ | 腾讯原生字段；精度略低，金额与 Baostock 差 <50 元 |
+| `baostock` | ✅ | ✅ 日/周/月线 | 分钟线无 `turn` 字段，`turnover` 为空 |
+| `akshare` / `efinance` | ✅ | ✅ | 东财原生字段 |
+| `tushare` | ✅ | ⚠️ 需权限 | 依赖 `daily_basic` 接口，无权限时该列为空 |
+| `mootdx` | ❌ | ❌ | 通达信协议仅提供 OHLCV，两列均为空 |
+
+> 若用旧版本脚本生成过 6 列 CSV，新增列不会自动回补，需要删除旧文件后重新下载。
 
 ### `select_stock.py`
 

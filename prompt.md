@@ -11,6 +11,16 @@ conda activate stock && python fetch_kline.py --datasource mootdx --start 202601
 说明：
 如果使用mootdx数据源下载行情数据非常慢，可以先执行这个命令： python -m mootdx bestip -vv
 
+# 推荐：使用腾讯（tx）数据源下载（最快，支持高并发）
+conda activate stock && python fetch_kline.py --datasource tx --mktcap-source tencent --start 20190101 --end today --frequency 4 --out ./data --workers 15 --exclude-gem true
+
+说明：
+腾讯源（--datasource tx，底层 ak.stock_zh_a_hist_tx）实测单只约 0.065 秒，15 线程稳定不崩溃，
+主板 ~1872 只全量下载 1~2 分钟（增量补齐 697 只仅 79 秒）；
+数据与 Baostock 口径一致（收盘价相同、成交额差 <50 元、换手率差 <0.01%），可混用。
+仅支持日线（--frequency 4），输出 8 列：date,open,close,high,low,volume,amount,turnover。
+注意：新浪源（sina）底层用 py_mini_racer，非线程安全，8 线程以上会崩溃，不建议使用。
+
 # 执行选股
 conda activate stock && python select_stock.py --data-dir ./data --config ./configs.json
 
@@ -22,7 +32,8 @@ conda activate stock && python select_stock.py --data-dir ./data --config ./conf
 | 数据源 | 数据来源 | 是否免费 / 费用 | 定位与备注 |
 | :--- | :--- | :--- | :--- |
 | **AkShare** | 爬虫聚合东方财富、新浪财经、腾讯财经等公开网页接口 | ✅ **完全免费** | 覆盖面极广，股票/基金/期货/宏观/另类都有；稳定性取决于上游网页，适合盘后研究、原型验证、特色数据补充，不适合作为实盘唯一数据源 |
-| **Baostock（证券宝）** | 官方维护的 A 股历史数据平台，从交易所/登记结算机构获取并清洗 | ✅ **完全免费，无需注册** | 专注 A 股日/周/月/分钟 K 线（支持前复权/后复权）和基础财务数据，从 IPO 至今全覆盖；入门日线回测最稳妥的免费选择，几乎不提供实时行情 |
+| **腾讯行情（tx）** | 腾讯证券公开行情接口，经 AkShare `stock_zh_a_hist_tx` 封装 | ✅ **完全免费** | **实测最快、支持高并发**：单只约 0.065 秒，15 线程稳定，主板全量 1~2 分钟；含日线 OHLCV + 成交额 + 换手率；精度略低于 Baostock（金额差 <50 元）；仅日线 |
+| **Baostock（证券宝）** | 官方维护的 A 股历史数据平台，从交易所/登记结算机构获取并清洗 | ✅ **完全免费，无需注册** | 专注 A 股日/周/月/分钟 K 线（支持前复权/后复权）和基础财务数据，从 IPO 至今全覆盖；数据精度高，但**查询串行、单只约 3 秒，全量需数小时**；几乎不提供实时行情 |
 | **efinance** | 封装东方财富公开行情与资金流接口 | ✅ **免费** | 比 AkShare 更轻量，专注股票/基金行情与资金流，API 简洁；同样受东方财富网页接口稳定性限制 |
 | **东方财富 / 新浪财经非官方网页接口** | 东方财富、新浪财经行情页面 | ✅ **免费**（代价是限流、封 IP、无 SLA） | 延迟不透明、无合规保障，多线程轮询易被封；仅适合个人盯盘或低频快照，不能作为策略核心信号源 |
 | **TickPlus** | 自有行情服务，封装交易所授权的 A 股/ETF/可转债/指数行情与财务数据，提供 REST + WebSocket | **部分免费**：注册即得基础版（免费，可用 Basic API）；高级版/专业版解锁分钟全推、逐笔、五档、集合竞价、涨停板等 | 强项是**全推 + 批量**和 **WebSocket 推送**（竞价、分钟、Tick），适合实时监控与短线策略；单 Token 单连接、Tick 最多订阅 100 只；需注册获取 token |
@@ -80,7 +91,7 @@ conda activate stock && python select_stock.py --data-dir ./data --config ./conf
 
 | 你的场景 | 首选（免费/低成本） | 次选或升级路径 |
 | :--- | :--- | :--- |
-| **零成本入门日线回测** | **Baostock**（无需注册，复权规范） | 掘金量化免费版（无限日线） |
+| **零成本入门日线回测** | **腾讯（tx）**（最快、支持高并发、含换手率） | Baostock（无需注册，复权规范，但慢） |
 | **A 股财务/多因子研究** | Tushare Pro **2000 积分档**（约 200 元/年） | 聚宽 JQData 免费额度 + 本地落库 |
 | **特色数据/另类因子探索** | **AkShare**（接口最广） | efinance（更轻量的东财封装） |
 | **实盘/盘中 Tick 级数据** | **QMT / miniQMT（开户免费）** | Choice / AlphaFeed |
@@ -128,4 +139,4 @@ kline = BasicApi.getDayKline(
 )
 ```
 
-以上表格可以直接作为选型对照。核心结论仍是：**Tushare Pro 适合严肃 A 股财务/回测，AkShare 适合免费特色数据补充，Baostock 适合免费历史日线，TickPlus 适合免费实时行情与 WebSocket 推送，QMT 是实盘免费数据质量最高的一档，Mootdx 应放弃。**
+以上表格可以直接作为选型对照。核心结论仍是：**腾讯（tx）适合免费日线全量下载（最快、支持高并发），Tushare Pro 适合严肃 A 股财务/回测，AkShare 适合免费特色数据补充，Baostock 适合需要分钟线或高精度的场景，TickPlus 适合免费实时行情与 WebSocket 推送，QMT 是实盘免费数据质量最高的一档，Mootdx 应放弃。**
