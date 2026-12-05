@@ -24,6 +24,7 @@ select_results.log
 
 # 数据目录
 data/
+data_mootdx_backup_20261205/
 
 # 配置文件
 configs.json
