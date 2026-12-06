@@ -96,6 +96,7 @@ def main():
     p.add_argument("--config", default="./configs.json", help="Selector 配置文件")
     p.add_argument("--date", help="交易日 YYYY-MM-DD；缺省=数据最新日期")
     p.add_argument("--tickers", default="all", help="'all' 或逗号分隔股票代码列表")
+    p.add_argument("--json-out", help="将选股结果写入该 JSON 文件，供下游调度脚本消费")
     args = p.parse_args()
 
     # --- 加载行情 ---
@@ -130,6 +131,7 @@ def main():
     selector_cfgs = load_config(Path(args.config))
 
     # --- 逐个 Selector 运行 ---
+    results: Dict[str, List[str]] = {}
     for cfg in selector_cfgs:
         if cfg.get("activate", True) is False:
             continue
@@ -140,6 +142,7 @@ def main():
             continue
 
         picks = selector.select(trade_date, data)
+        results[alias] = picks
 
         # 将结果写入日志，同时输出到控制台
         logger.info("")
@@ -147,6 +150,19 @@ def main():
         logger.info("交易日: %s", trade_date.date())
         logger.info("符合条件股票数: %d", len(picks))
         logger.info("%s", ", ".join(picks) if picks else "无符合条件股票")
+
+    # --- 机器可读输出（供调度脚本消费） ---
+    if args.json_out:
+        payload = {
+            "trade_date": trade_date.strftime("%Y-%m-%d"),
+            "results": results,
+        }
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        logger.info("选股结果已写入 %s", out_path)
 
 
 if __name__ == "__main__":

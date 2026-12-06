@@ -24,7 +24,10 @@ select_results.log
 
 # 数据目录
 data/
-data_mootdx_backup_20261205/
+panel/
+pred/
+backtest*/
+
 
 # 配置文件
 configs.json
@@ -34,3 +37,6 @@ appendix.json
 *.swp
 *.swo
 *~
+.trae-html-share-packages/
+lightgbm-backtest-report/
+StockTradebyZ.code-workspace
